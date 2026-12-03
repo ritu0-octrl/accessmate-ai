@@ -32,6 +32,11 @@ const NOMINATIM_HIT = [
   },
 ];
 
+// URL classifiers used by the mocks.
+function isNominatim(u) { return u.includes("nominatim"); }
+function isAsia(u) { return u.includes("ovp.dresel.systems"); }
+function isPlanet(u) { return u.includes("overpass"); }
+
 function overpassResponse(elements) {
   return { elements };
 }
@@ -133,13 +138,20 @@ async function main() {
   res = await fetch(`${base}/api/places/search`);
   check("missing q responds 400", res.status === 400, `got ${res.status}`);
 
-  // Case 2: successful search with mocked Nominatim + Overpass
-  console.log("\nCase 2: successful search and normalization (mocked)");
+  // Case 2: successful search, served by the Asia endpoint
+  console.log("\nCase 2: successful search, Asia endpoint serving (mocked)");
+  let asiaCalls = 0;
+  let planetCalls = 0;
   res = await withMockedFetch(
     (url, options) => {
       const u = String(url);
-      if (u.includes("nominatim")) return Promise.resolve(jsonResponse(200, NOMINATIM_HIT));
-      if (u.includes("overpass")) {
+      if (isNominatim(u)) return Promise.resolve(jsonResponse(200, NOMINATIM_HIT));
+      if (isAsia(u)) {
+        asiaCalls++;
+        return Promise.resolve(jsonResponse(200, overpassResponse(MIXED_ELEMENTS)));
+      }
+      if (isPlanet(u)) {
+        planetCalls++;
         return Promise.resolve(jsonResponse(200, overpassResponse(MIXED_ELEMENTS)));
       }
       return Promise.resolve(jsonResponse(404, {}));
@@ -199,6 +211,65 @@ async function main() {
       JSON.stringify(chai.accessibility)
     );
   }
+  check("Asia endpoint was tried first", asiaCalls === 1, `called ${asiaCalls} times`);
+  check("Planet endpoints were NOT needed (Asia had results)", planetCalls === 0, `called ${planetCalls} times`);
+
+  // Case 2b: Asia endpoint returns empty → fallback to planet
+  console.log("\nCase 2b: Asia endpoint empty, falls back to planet endpoint");
+  let asiaEmpty = 0;
+  let planetUsed = 0;
+  res = await withMockedFetch(
+    (url) => {
+      const u = String(url);
+      if (isNominatim(u)) return Promise.resolve(jsonResponse(200, NOMINATIM_HIT));
+      if (isAsia(u)) {
+        asiaEmpty++;
+        return Promise.resolve(jsonResponse(200, overpassResponse([]))); // empty valid JSON
+      }
+      if (isPlanet(u)) {
+        planetUsed++;
+        return Promise.resolve(jsonResponse(200, overpassResponse(MIXED_ELEMENTS)));
+      }
+      return Promise.resolve(jsonResponse(404, {}));
+    },
+    () => fetch(`${base}/api/places/search?q=${encodeURIComponent("cafes in Phagwara")}`)
+  );
+  body = await res.json();
+  check("responds 200 after fallback", res.status === 200, `got ${res.status}`);
+  check("Asia was tried (once)", asiaEmpty === 1, `called ${asiaEmpty} times`);
+  check("Planet endpoint used as fallback", planetUsed >= 1, `called ${planetUsed} times`);
+  check("count is 2 from planet result", body.count === 2, `got ${body.count}`);
+
+  // Case 2c: Asia endpoint returns XML with HTTP 200 → treated as malformed → fallback
+  console.log("\nCase 2c: Asia endpoint returns XML/HTML with HTTP 200, falls back");
+  let asiaXml = 0;
+  let planetAfterXml = 0;
+  const XML_RESPONSE = {
+    ok: true,
+    status: 200,
+    json: async () => { throw new SyntaxError("not json"); },
+  };
+  res = await withMockedFetch(
+    (url) => {
+      const u = String(url);
+      if (isNominatim(u)) return Promise.resolve(jsonResponse(200, NOMINATIM_HIT));
+      if (isAsia(u)) {
+        asiaXml++;
+        return Promise.resolve(XML_RESPONSE);
+      }
+      if (isPlanet(u)) {
+        planetAfterXml++;
+        return Promise.resolve(jsonResponse(200, overpassResponse(MIXED_ELEMENTS)));
+      }
+      return Promise.resolve(jsonResponse(404, {}));
+    },
+    () => fetch(`${base}/api/places/search?q=${encodeURIComponent("hospitals in Phagwara")}`)
+  );
+  body = await res.json();
+  check("responds 200 after XML fallback", res.status === 200, `got ${res.status}`);
+  check("Asia was called once", asiaXml === 1, `called ${asiaXml} times`);
+  check("Planet endpoint used after XML response", planetAfterXml >= 1, `called ${planetAfterXml} times`);
+  check("results present from planet fallback", body.count === 2, `got ${body.count}`);
 
   // Case 3: location not found
   console.log("\nCase 3: geocoder finds no location");
@@ -214,14 +285,14 @@ async function main() {
   check("responds 404", res.status === 404, `got ${res.status}`);
   check("honest error mentions location", /couldn't find a location/i.test(body.error || ""), body.error);
 
-  // Case 4: Overpass unavailable (network failure)
-  console.log("\nCase 4: Overpass service unreachable");
+  // Case 4: Overpass unavailable (all endpoints fail, Asia included)
+  console.log("\nCase 4: Overpass service unreachable (Asia and planet)");
   res = await withMockedFetch(
     (url) => {
       const u = String(url);
-      if (u.includes("nominatim")) return Promise.resolve(jsonResponse(200, NOMINATIM_HIT));
-      if (u.includes("overpass")) return Promise.reject(new Error("network down"));
-      return Promise.resolve(jsonResponse(404, {}));
+      if (isNominatim(u)) return Promise.resolve(jsonResponse(200, NOMINATIM_HIT));
+      // Asia and all planet/regional endpoints: network failure
+      return Promise.reject(new Error("network down"));
     },
     () => fetch(`${base}/api/places/search?q=${encodeURIComponent("cafes in Phagwara")}`)
   );

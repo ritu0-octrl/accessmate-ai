@@ -24,11 +24,15 @@ import {
 const NOMINATIM_URL = "https://nominatim.openstreetmap.org/search";
 
 // Overpass instances, in preference order.
+//   ASIA endpoint: covers the platform's primary region (India) — tried
+//     FIRST. An empty valid response is NOT final (coverage boundaries
+//     are uncertain), so we continue to the worldwide endpoints below.
 //   PLANET instances mirror the full worldwide OSM dataset: a valid
 //   response (even an empty one) is authoritative for Indian queries.
 //   REGIONAL instances only carry part of the world: an empty response
 //   from them means "I don't have this region", not "nothing exists",
 //   so we only accept a non-empty response from them.
+const OVERPASS_ASIA = ["https://ovp.dresel.systems/api-as/interpreter"];
 const OVERPASS_PLANET = [
   "https://overpass-api.de/api/interpreter",
   "https://overpass.osm-mannheim.de/api/interpreter",
@@ -202,7 +206,16 @@ out center;`;
 
   let lastErrorKind = null;
 
-  // Planet instances first — a valid response here is final.
+  // Asia endpoint first — a NON-EMPTY valid response is used directly.
+  // Empty, malformed (XML/HTML), or failed responses continue to the
+  // worldwide endpoints below.
+  for (const url of OVERPASS_ASIA) {
+    const result = await tryInstance(url, false);
+    if (result.elements) return result.elements;
+    lastErrorKind = result.error;
+  }
+
+  // Planet instances next — a valid response here is final.
   for (const url of OVERPASS_PLANET) {
     const result = await tryInstance(url, true);
     if (result.elements) return result.elements;

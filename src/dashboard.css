@@ -1,15 +1,15 @@
-/* ACCESSMATE AI — dashboard theme (deep navy, lavender, electric blue) */
+/* ACCESSMATE AI — calm, polished accessibility dashboard */
 
 :root {
-  --bg: #0b1530;
-  --bg-2: #101c36;
-  --panel: rgba(255, 255, 255, 0.055);
-  --panel-border: rgba(201, 196, 240, 0.18);
-  --ink-2: #e8ecff;
-  --muted-2: #a4b0d6;
-  --accent-2: #4d7cff;
-  --lav: #c9c4f0;
-  --cyan: #54e0ff;
+  --bg: #f3f6fb;
+  --bg-2: #ffffff;
+  --panel: rgba(255, 255, 255, 0.94);
+  --panel-border: #e1e8f0;
+  --ink-2: #17243b;
+  --muted-2: #64748b;
+  --accent-2: #087e75;
+  --lav: #087e75;
+  --cyan: #0e9f91;
 }
 
 html,
@@ -58,8 +58,7 @@ body {
   flex-direction: column;
   min-width: 0;
   background:
-    radial-gradient(1100px 500px at 85% -10%, rgba(77, 124, 255, 0.14), transparent 60%),
-    radial-gradient(800px 400px at -10% 110%, rgba(201, 196, 240, 0.08), transparent 60%),
+    radial-gradient(900px 420px at 85% -10%, rgba(14, 159, 145, 0.09), transparent 65%),
     var(--bg);
 }
 
@@ -83,13 +82,13 @@ body {
   align-items: center;
   gap: 0.6rem;
   font-weight: 700;
-  color: #fff;
+  color: #17243b;
   letter-spacing: 0.02em;
 }
 
 .sidebar-brand em {
   font-style: normal;
-  color: var(--cyan);
+  color: #087e75;
 }
 
 .sidebar-brand .brand-mark {
@@ -99,9 +98,10 @@ body {
   width: 2.1rem;
   height: 2.1rem;
   border-radius: 10px;
-  background: var(--accent-2);
+  background: linear-gradient(145deg, #0e9f91, #087e75);
   color: #fff;
   font-weight: 800;
+  box-shadow: 0 5px 12px rgba(8, 126, 117, .22);
 }
 
 .sidebar-nav {
@@ -173,7 +173,7 @@ body {
 .header-title h1 {
   margin: 0;
   font-size: 1.45rem;
-  color: #fff;
+  color: #142238;
   letter-spacing: 0.01em;
 }
 
@@ -188,7 +188,7 @@ body {
 
 .header-search input {
   flex: 1 1 280px;
-  background: rgba(11, 21, 48, 0.7);
+  background: #fff;
   border: 1px solid var(--panel-border);
   color: var(--ink-2);
   border-radius: 10px;
@@ -197,6 +197,36 @@ body {
 }
 
 .header-search input::placeholder { color: #6f7ba3; }
+
+.dash-header { box-shadow: 0 12px 34px rgba(24, 47, 75, .07); }
+.header-title h1 { font-size: clamp(1.55rem, 2.2vw, 2rem); letter-spacing: -.035em; }
+.header-search { margin-top: .45rem; }
+.header-search input { min-height: 48px; border-radius: 12px; }
+.header-search .btn { min-height: 48px; border-radius: 12px; padding-inline: 1.7rem; }
+.panel, .map-panel { box-shadow: 0 10px 30px rgba(24, 47, 75, .055); }
+.panel h2 { color: #142238; letter-spacing: -.02em; }
+.chip { background: #f7fafc; border-color: #dbe5ed; color: #304157; }
+.chip:hover { background: #e9f5f3; border-color: #9bd4cc; }
+.chip.toggle.on { background: #e5f5f2; border-color: #8ccfc5; color: #086b63; }
+.category-filter select { background: #fff; color: var(--ink-2); }
+.result-item { background: #fff; border-color: #e1e8f0; }
+.result-item:hover { background: #f7fbfc; }
+.result-item.selected { background: #eaf7f5; border-color: var(--cyan); }
+.map-wrap { border-color: #d9e2eb; }
+.map-legend { background: #fff; border-color: #e1e8f0; color: #52647a; }
+.state-banner { box-shadow: 0 8px 24px rgba(24, 47, 75, .05); }
+.dash-footer { border-top: 1px solid #e1e8f0; padding: 1rem 1.5rem; }
+
+@media (max-width: 760px) {
+  .app-shell { grid-template-columns: 1fr; }
+  .sidebar { position: static; }
+  .sidebar-nav { flex-direction: row; overflow-x: auto; }
+  .sidebar-nav button { white-space: nowrap; width: auto; }
+  .sidebar-foot { display: none; }
+  .results-layout { grid-template-columns: 1fr; }
+  .results-list { max-height: 260px; }
+  .dash-header, .dash-main { margin-inline: .65rem; padding-inline: .9rem; }
+}
 
 .header-search .btn {
   padding: 0.65rem 1.4rem;
@@ -211,28 +241,6 @@ body {
 }
 
 .header-search .btn:hover { filter: brightness(1.15); }
-
-.detect-wrap { display: flex; flex-direction: column; gap: 0.3rem; }
-
-.detect-btn {
-  background: transparent;
-  border: 1px solid var(--panel-border);
-  color: var(--lav);
-  border-radius: 10px;
-  padding: 0.6rem 0.9rem;
-  font: inherit;
-  font-size: 0.88rem;
-  cursor: pointer;
-}
-
-.detect-btn[disabled] { opacity: 0.6; cursor: wait; }
-
-.detect-status {
-  margin: 0;
-  font-size: 0.8rem;
-  color: #ff9d9d;
-  max-width: 26ch;
-}
 
 .header-help { margin: 0; font-size: 0.8rem; }
 

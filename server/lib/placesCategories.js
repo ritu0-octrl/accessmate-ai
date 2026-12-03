@@ -138,7 +138,7 @@ const CATALOGUE = [
     keywords: ["bus", "bus-stop", "bus-stops", "busstop", "busstops"],
     category: "bus-stops",
     group: "transport",
-    filter: 'nwr["highway"="bus_stop"]',
+    filter: 'nwr["highway"="bus_stop"]; nwr["public_transport"="platform"]; nwr["amenity"="bus_station"]',
     output: "center",
   },
   {

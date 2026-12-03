@@ -167,18 +167,24 @@ async function geocode(whereText) {
 //   move on. If everything fails, we report unavailability —
 //   we never fabricate places.
 async function overpassSearch(location, filter, outputMode = "center") {
-  // Linear features (footways, steps…) request real geometry via
-  // `out geom`; everything else uses `out center` for point placement.
   const outClause = outputMode === "geom" ? "out geom;" : "out center;";
+  const around = `(around:${SEARCH_RADIUS_M},${location.lat},${location.lon})`;
+  const scopedFilter = filter.replace(
+    /\b(nwr|node|way|relation)\b/g,
+    `$1${around}`
+  );
+  const terminatedFilter = scopedFilter.trimEnd().endsWith(";")
+    ? scopedFilter
+    : `${scopedFilter};`;
   const query = `[out:json][timeout:25];
 (
-  ${filter}
-  (around:${SEARCH_RADIUS_M},${location.lat},${location.lon});
+  ${terminatedFilter}
 );
 ${outClause}`;
 
   const tryInstance = async (instanceUrl, acceptEmpty) => {
     let res;
+
     try {
       res = await rateLimitedFetch(instanceUrl, {
         method: "POST",
@@ -186,51 +192,75 @@ ${outClause}`;
         body: `data=${encodeURIComponent(query)}`,
       });
     } catch (err) {
+      console.error("[Overpass] NETWORK ERROR:", instanceUrl, err.message);
       return { error: "unreachable" };
     }
 
-    // Do not retry 403/429 — move on (still 1 req/sec globally).
+    console.log("[Overpass] HTTP:", instanceUrl, res.status);
+
     if (res.status === 403 || res.status === 429) {
       return { error: "rate_limited" };
     }
+
     if (!res.ok) {
+      const errorBody = await res.text().catch(() => "");
+      console.error("[Overpass] ERROR BODY:", instanceUrl, res.status, errorBody.slice(0, 1200));
       return { error: "bad_status" };
     }
 
     const data = await res.json().catch(() => null);
-    if (!data || !Array.isArray(data.elements)) {
+
+    console.log(
+      "[Overpass] BODY:",
+      instanceUrl,
+      JSON.stringify(data).slice(0, 700)
+    );
+
+    if (!data || !Array.isArray(data.elements) || data.remark) {
       return { error: "malformed" };
     }
+
+    console.log("[Overpass] ELEMENT COUNT:", instanceUrl, data.elements.length);
+
     if (data.elements.length === 0 && !acceptEmpty) {
       return { error: "no_regional_data" };
     }
+
     return { elements: data.elements };
   };
 
   let lastErrorKind = null;
 
-  // Asia endpoint first — a NON-EMPTY valid response is used directly.
-  // Empty, malformed (XML/HTML), or failed responses continue to the
-  // worldwide endpoints below.
+  // 1. Asia endpoint: accept non-empty results only.
   for (const url of OVERPASS_ASIA) {
-    const result = await tryInstance(url, false);
-    if (result.elements) return result.elements;
+    const result = await tryInstance(url, true);
+
+    if (result.elements?.length > 0) {
+      return result.elements;
+    }
+
     lastErrorKind = result.error;
   }
 
-  // Planet instances next — a valid response here is final.
+  // 2. Worldwide endpoints: a valid empty response is authoritative.
   for (const url of OVERPASS_PLANET) {
     const result = await tryInstance(url, true);
-    if (result.elements) return result.elements;
-    if (result.error === "no_regional_data") continue;
+
+    if (result.elements) {
+      return result.elements;
+    }
+
     lastErrorKind = result.error;
   }
 
-  // All planet instances failed — try regional ones, but only accept
-  // a non-empty response (they may not cover India).
+  // 3. Regional endpoints: accept non-empty results only.
   for (const url of OVERPASS_REGIONAL) {
     const result = await tryInstance(url, false);
-    if (result.elements) return result.elements;
+
+    if (result.elements?.length > 0) {
+      return result.elements;
+    }
+
     lastErrorKind = result.error;
   }
 
@@ -240,12 +270,16 @@ ${outClause}`;
       "The place data service is rate-limiting us. Please try again in a minute.",
     bad_status: "The Overpass service returned an error.",
     malformed: "The Overpass service returned malformed data.",
+    no_regional_data: "No usable regional map data was returned.",
   };
 
   throw new PlacesError(
     messages[lastErrorKind] || "The Overpass service could not be reached.",
     {
-      code: lastErrorKind === "rate_limited" ? "OVERPASS_RATE_LIMITED" : "OVERPASS_UNAVAILABLE",
+      code:
+        lastErrorKind === "rate_limited"
+          ? "OVERPASS_RATE_LIMITED"
+          : "OVERPASS_UNAVAILABLE",
       status: lastErrorKind === "rate_limited" ? 429 : 502,
     }
   );

@@ -11,68 +11,13 @@ import PlacesMap, { AccessibilityEvidence, layerOf } from "./PlacesMap.jsx";
 import Sidebar from "./Sidebar.jsx";
 import Analytics from "./Analytics.jsx";
 
-// ── Location detection (honest, user-triggered) ─────────────────────────
-
-function DetectLocation({ onDetect }) {
-  const [status, setStatus] = useState("idle");
-  const [error, setError] = useState(null);
-
-  function handleDetect() {
-    if (!navigator.geolocation) {
-      setError("Your browser does not support location detection.");
-      return;
-    }
-    setStatus("waiting");
-    setError(null);
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        // Coordinates are kept in memory only, never displayed raw
-        // or stored. A future nearby-search will use them.
-        onDetect({ lat: pos.coords.latitude, lng: pos.coords.longitude });
-        setStatus("idle");
-      },
-      (err) => {
-        setStatus("error");
-        setError(
-          err.code === err.PERMISSION_DENIED
-            ? "Location permission was denied. You can still search by typing a city or PIN code."
-            : "We couldn't determine your location right now. Please type a city, landmark or PIN code."
-        );
-      },
-      { enableHighAccuracy: false, timeout: 10000, maximumAge: 60000 }
-    );
-  }
-
-  return (
-    <div className="detect-wrap">
-      <button
-        type="button"
-        className="detect-btn"
-        onClick={handleDetect}
-        disabled={status === "waiting"}
-        aria-label={status === "waiting" ? "Detecting your location" : "Use my location"}
-      >
-        <span aria-hidden="true">📍</span>
-        {status === "waiting" ? "Detecting…" : "Use my location"}
-      </button>
-      {error && (
-        <p className="detect-status" role="alert">
-          {error}
-        </p>
-      )}
-    </div>
-  );
-}
-
 // ── Suggested searches ──────────────────────────────────────────────────
 
 const SUGGESTIONS = [
   "restaurants in Phagwara",
   "hospitals in Jalandhar",
-  "bus stops in Jalandhar",
   "railway stations in Phagwara",
   "footways in Jalandhar",
-  "crossings in Phagwara",
 ];
 
 // Layer toggle definitions (Phase 2 map layers).
@@ -81,7 +26,6 @@ const LAYER_TOGGLES = [
   { key: "transport", label: "Transport" },
   { key: "rail", label: "Rail / Metro" },
   { key: "roads", label: "Roads & Footpaths" },
-  { key: "crossings", label: "Crossings" },
   { key: "evidence", label: "Evidence overlay" },
 ];
 
@@ -96,7 +40,6 @@ export default function Dashboard() {
     transport: true,
     rail: true,
     roads: true,
-    crossings: true,
     evidence: true,
   });
 
@@ -132,11 +75,11 @@ export default function Dashboard() {
   // Group-specific views force their layer on and others off.
   const viewLayers = useMemo(() => {
     if (view === "places")
-      return { ...layers, places: true, transport: false, rail: false, roads: false, crossings: false };
+      return { ...layers, places: true, transport: false, rail: false, roads: false };
     if (view === "transport")
-      return { ...layers, transport: true, rail: true, places: false, roads: false, crossings: false };
+      return { ...layers, transport: true, rail: true, places: false, roads: false };
     if (view === "roads")
-      return { ...layers, roads: true, crossings: true, places: false, transport: false, rail: false };
+      return { ...layers, roads: true, places: false, transport: false, rail: false };
     return layers;
   }, [view, layers]);
 
@@ -166,7 +109,13 @@ export default function Dashboard() {
     [results]
   );
 
-  const showMapArea = ["explore", "places", "transport", "roads"].includes(view);
+const showMapArea = [
+  "overview",
+  "explore",
+  "places",
+  "transport",
+  "roads",
+].includes(view);
 
   return (
     <div className="app-shell">
@@ -197,18 +146,9 @@ export default function Dashboard() {
             <button type="submit" className="btn btn-primary">
               Search
             </button>
-            <DetectLocation
-              onDetect={() =>
-                setSearchState({
-                  status: "error",
-                  error:
-                    "Your location has been detected. Nearby discovery will be available once a nearby search is wired to Overpass.",
-                })
-              }
-            />
           </form>
           <p id="search-help" className="header-help muted">
-            Category + city. Try &ldquo;bus stops in Jalandhar&rdquo;,
+            Category + city. Try &ldquo;parks in Jalandhar&rdquo;,
             &ldquo;footpaths in Phagwara&rdquo;, &ldquo;hospitals in Delhi&rdquo;.
           </p>
         </header>
@@ -258,8 +198,7 @@ export default function Dashboard() {
                   ))}
                 </div>
                 <p className="muted small">
-                  Every feature carries an evidence status. A bus stop
-                  existing says nothing about the bus. A footway existing
+                  Every feature carries an evidence status. A footway existing
                   says nothing about its surface. Where we have no data, we
                   say <strong>unknown</strong>.
                 </p>

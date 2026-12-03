@@ -85,7 +85,13 @@ async function main() {
     check("accessible_restroom is provider_listed", l.accessible_restroom === "provider_listed", `got ${l.accessible_restroom}`);
     check("accessible_parking is provider_listed", l.accessible_parking === "provider_listed", `got ${l.accessible_parking}`);
     check("lifts_elevators is provider_listed", l.lifts_elevators === "provider_listed", `got ${l.lifts_elevators}`);
-    check("visual_accessibility is unknown (not mentioned)", l.visual_accessibility === "unknown", `got ${l.visual_accessibility}`);
+    // The provider text mentions Braille buttons and voice announcement
+    // on the elevators — a genuine visual-accessibility signal — so this
+    // is legitimately provider_listed (verified: the model returns the
+    // exact quote "Braille buttons and voice announcement").
+    check("visual_accessibility is provider_listed (Braille + voice announcements are mentioned)", l.visual_accessibility === "provider_listed", `got ${l.visual_accessibility}`);
+    // No seating statement anywhere in the source text.
+    check("accessible_seating is unknown (not mentioned)", l.accessible_seating === "unknown", `got ${l.accessible_seating}`);
     check("sourceType preserved", r1.json.sourceType === "provider_listed");
     check("sourceDescription preserved", r1.json.sourceDescription === "Official mall facility information page");
     const wc = r1.json.features.find((f) => f.key === "wheelchair_access");

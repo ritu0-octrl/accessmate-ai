@@ -17,7 +17,7 @@
 import { GoogleGenAI } from "@google/genai";
 import { FEATURE_KEYS } from "../lib/evidence.js";
 
-const MODEL = "gemini-2.5-flash";
+const MODEL = "gemini-3.5-flash-lite";
 
 function buildPrompt(sourceText, sourceDescription) {
   return `You are an accessibility information extraction tool for ACCESSMATE AI,
@@ -137,24 +137,31 @@ function parseModelJson(text) {
 export async function analyzeAccessibilityText(sourceText, sourceDescription) {
   const ai = getClient();
 
-  let response;
-  try {
-    response = await ai.models.generateContent({
-      model: MODEL,
-      contents: buildPrompt(sourceText, sourceDescription),
-      config: {
-        responseMimeType: "application/json",
-        temperature: 0, // deterministic extraction, no creativity
-      },
-    });
-  } catch (err) {
-    // Never include the key or the full upstream error in what we rethrow.
-    console.error("[geminiService] upstream error:", err?.message);
-    throw new GeminiError("The Gemini API request failed.", {
-      code: "GEMINI_UPSTREAM",
-    });
-  }
+  // Google sometimes returns a transient 503 ("high demand") for this
+  // model. One retry after a short wait covers those cases without
+  // hanging the request for long.
+  const MAX_ATTEMPTS = 2;
+  let lastError = null;
 
-  const text = response?.text || "";
-  return parseModelJson(text);
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    try {
+      const response = await ai.models.generateContent({
+        model: MODEL,
+        contents: buildPrompt(sourceText, sourceDescription),
+        config: {
+          responseMimeType: "application/json",
+          temperature: 0, // deterministic extraction, no creativity
+        },
+      });
+      return parseModelJson(response?.text || "");
+    } catch (err) {
+      // Never include the key or the full upstream error in what we rethrow.
+      console.error(`[geminiService] upstream error (attempt ${attempt}):`, err?.message);
+      lastError = new GeminiError("The Gemini API request failed.", {
+        code: "GEMINI_UPSTREAM",
+      });
+      if (attempt < MAX_ATTEMPTS) await new Promise((r) => setTimeout(r, 2000));
+    }
+  }
+  throw lastError;
 }

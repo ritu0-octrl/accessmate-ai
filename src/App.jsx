@@ -1,5 +1,8 @@
 import { useState } from "react";
 import "./index.css";
+import "./places.css";
+import PlaceResults from "./components/PlaceResults.jsx";
+import { searchPlaces } from "./api/places.js";
 
 // ── Individual section components defined below ──────────────────────────
 
@@ -122,7 +125,7 @@ function DetectLocation({ onDetect }) {
 
 // ── Hero + search panel ──────────────────────────────────────────────────
 
-function Hero() {
+function Hero({ onSearch }) {
   const [query, setQuery] = useState("");
   const [notice, setNotice] = useState(null);
 
@@ -140,38 +143,43 @@ function Hero() {
   function handleSubmit(e) {
     e.preventDefault();
 
-    // Until the Google Places API is connected, we do not run a real
-    // search. We show an honest inline message instead of pretending
-    // that results were found.
-    if (query.trim()) {
-      setNotice({
-        type: "search",
-        text: `You searched for "${query.trim()}". Place search results are coming soon — we're connecting to the Google Places API to cover all of India.`,
-      });
-    } else {
+    if (!query.trim()) {
       setNotice({
         type: "search",
         text: "Please enter a city, locality, landmark, address or PIN code to search.",
+      });
+      return;
+    }
+
+    // Real search: hand the query to the app, which calls the
+    // backend and renders results below the hero.
+    if (onSearch) {
+      onSearch(query.trim());
+      setNotice(null);
+    } else {
+      setNotice({
+        type: "search",
+        text: "Search is not available right now.",
       });
     }
   }
 
   function handleDetect(coords) {
-    // Retain the detected coordinates in memory for the future
-    // nearby-search feature. Not displayed, not persisted anywhere.
+    // Keep coordinates in React memory only.
+    // They will be used for nearby search when Google Places is integrated.
     setUserLocation(coords);
 
-    // The detected location replaces any manual search text.
+    // Clear any previous manual search.
     setQuery("");
 
-    // Honest message: we confirm detection, but we do NOT claim that
-    // nearby accessible places have been found — that requires the
-    // Google Places API, which is not connected yet.
+    // Show an honest location-detection confirmation.
     setNotice({
       type: "location",
       text: "Your location has been detected. Nearby place discovery will be available once Google Places is connected.",
     });
   }
+
+
 
   return (
     <main id="main">
@@ -274,8 +282,9 @@ function Hero() {
             )}
 
             <p id="search-hint" className="search-hint">
-              Enter a city, locality, landmark, address or PIN code.
-              Covers all 28&nbsp;states and 8&nbsp;union territories.
+              Try a category with a location, e.g. &ldquo;restaurants in
+              Phagwara&rdquo; or &ldquo;hospitals in Jalandhar&rdquo;.
+              Place data comes from OpenStreetMap, across all of India.
             </p>
           </div>
         </div>
@@ -512,6 +521,31 @@ function Footer() {
 // ── Root App ─────────────────────────────────────────────────────────────
 
 export default function App() {
+  // Place-search state, fed by the backend.
+  // status: "idle" | "loading" | "error" | "empty" | "success"
+  const [searchState, setSearchState] = useState({ status: "idle" });
+
+  async function handleSearch(query) {
+    setSearchState({ status: "loading", query });
+
+    try {
+      const data = await searchPlaces(query);
+      if (data?.success && Array.isArray(data.results) && data.results.length > 0) {
+        setSearchState({ status: "success", query, data });
+      } else if (data?.success) {
+        setSearchState({ status: "empty", query, data });
+      } else {
+        setSearchState({
+          status: "error",
+          query,
+          error: data?.error || "The search returned no usable response.",
+        });
+      }
+    } catch (err) {
+      setSearchState({ status: "error", query, error: err.message });
+    }
+  }
+
   return (
     <>
       {/* Skip link: lets keyboard users jump straight to content */}
@@ -520,7 +554,8 @@ export default function App() {
       </a>
 
       <Navbar />
-      <Hero />
+      <Hero onSearch={handleSearch} />
+      <PlaceResults searchState={searchState} />
       <Categories />
       <HowItWorks />
       <EvidenceStatuses />

@@ -18,10 +18,20 @@ import placesRoutes from "./routes/places.js";
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// The Vite dev server runs on 5173; allow it to call our API in development.
+// The Vite dev server runs on 5173 (or a nearby port if taken, e.g.
+// 5174); allow those dev origins to call our API in development.
+const DEV_ORIGINS = [
+  "http://localhost:5173",
+  "http://localhost:5174",
+  "http://127.0.0.1:5173",
+  "http://127.0.0.1:5174",
+];
+
 app.use(
   cors({
-    origin: process.env.ALLOWED_ORIGIN || "http://localhost:5173",
+    origin: process.env.ALLOWED_ORIGIN
+      ? process.env.ALLOWED_ORIGIN.split(",")
+      : DEV_ORIGINS,
   })
 );
 

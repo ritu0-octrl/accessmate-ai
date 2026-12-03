@@ -19,6 +19,7 @@ import {
   parseQuery,
   overpassFilterFor,
   categoryNameFor,
+  outputModeFor,
 } from "../lib/placesCategories.js";
 
 const NOMINATIM_URL = "https://nominatim.openstreetmap.org/search";
@@ -46,7 +47,6 @@ const USER_AGENT =
   "ACCESSMATE-AI/1.0 (accessibility discovery project; hackathon demo)";
 
 const SEARCH_RADIUS_M = 3000; // per spec: 3 km radius
-const MAX_RESULTS = 20; // per spec: cap at 20
 const REQUEST_TIMEOUT_MS = 15000; // per-request timeout
 const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes, per spec
 
@@ -166,13 +166,16 @@ async function geocode(whereText) {
 //   empty means "this mirror doesn't cover that region", and we
 //   move on. If everything fails, we report unavailability —
 //   we never fabricate places.
-async function overpassSearch(location, filter) {
+async function overpassSearch(location, filter, outputMode = "center") {
+  // Linear features (footways, steps…) request real geometry via
+  // `out geom`; everything else uses `out center` for point placement.
+  const outClause = outputMode === "geom" ? "out geom;" : "out center;";
   const query = `[out:json][timeout:25];
 (
   ${filter}
   (around:${SEARCH_RADIUS_M},${location.lat},${location.lon});
 );
-out center;`;
+${outClause}`;
 
   const tryInstance = async (instanceUrl, acceptEmpty) => {
     let res;
@@ -250,17 +253,76 @@ out center;`;
 
 // ── Normalization: OSM element → ACCESSMATE result ───────────────────────
 
-// Map of the accessibility evidence we track → the OSM tag keys that
-// provide it. A feature is only ever reported when one of these keys
-// actually exists on the element.
+// ── Accessibility attributes per layer group ────────────────────────────
+//
+// A feature is only ever reported when one of its tag keys (or its
+// value test) actually passes on the element. A place's category or
+// name NEVER implies accessibility. OSM tags are community-
+// contributed, so present evidence is labeled community_reported.
+// A bus stop existing says NOTHING about the bus being wheelchair-
+// accessible — only tags on the stop itself are ever reported.
+//
+// valueTest: optional predicate over the whole tag object, for cases
+// where the evidence is a tag VALUE (e.g. crossing=traffic_signals).
+
 const ACCESSIBILITY_TAG_MAP = {
-  wheelchair_access: ["wheelchair", "wheelchair:description", "stepfree"],
-  accessible_restroom: ["toilets:wheelchair", "toilets:disabled"],
-  accessible_parking: ["capacity:disabled", "disabled_parking"],
-  accessible_seating: ["indoor_seating:wheelchair"],
-  lifts_elevators: ["elevator", "lift"],
-  visual_accessibility: ["tactile_paving", "blind", "description:blind"],
+  // Places: buildings and venues
+  places: [
+    ["wheelchair_access", ["wheelchair", "wheelchair:description", "stepfree"]],
+    ["accessible_restroom", ["toilets:wheelchair", "toilets:disabled"]],
+    ["accessible_parking", ["capacity:disabled", "disabled_parking"]],
+    ["accessible_seating", ["indoor_seating:wheelchair"]],
+    ["lifts_elevators", ["elevator", "lift"]],
+    ["visual_accessibility", ["tactile_paving", "blind", "description:blind"]],
+  ],
+  // Transport: stops, stations and platforms (NOT the vehicles)
+  transport: [
+    ["wheelchair_boarding", ["wheelchair"]],
+    ["step_free_platform", ["kerb:height", "step_free", "level"]],
+    ["tactile_paving", ["tactile_paving"]],
+    ["shelter", ["shelter"]],
+    ["seating_bench", ["bench"]],
+  ],
+  // Pedestrian: footways, crossings, kerbs
+  pedestrian: [
+    ["kerb_ramps", ["kerb"], (tags) => tags.kerb === "flush" || tags.kerb === "lowered"],
+    ["tactile_paving", ["tactile_paving"]],
+    ["crossing_signalled", ["crossing:signals", "traffic_signals:crossing"], (tags) =>
+      tags.crossing === "traffic_signals" || tags["crossing:signals"] === "yes"],
+    ["surface_condition", ["surface", "smoothness"]],
+    ["steps_or_barriers", ["step_count", "barrier", "conveying"]],
+    ["wheelchair_usable", ["wheelchair"]],
+  ],
 };
+
+function buildAccessibilityEvidence(tags, group = "places") {
+  const features = ACCESSIBILITY_TAG_MAP[group] || ACCESSIBILITY_TAG_MAP.places;
+  const evidence = {};
+
+  for (const [feature, tagKeys, valueTest] of features) {
+    let found = null;
+    for (const key of tagKeys) {
+      if (tags[key] !== undefined && tags[key] !== "") {
+        found = { key, value: tags[key] };
+        break;
+      }
+    }
+    // A value test that fails is NOT evidence (e.g. kerb=raised is not
+    // a ramp) — it stays unknown rather than being miscounted.
+    if (found && valueTest && !valueTest(tags)) found = null;
+
+    if (found) {
+      evidence[feature] = {
+        status: "community_reported",
+        sourceTag: found.key,
+        value: found.value,
+      };
+    } else {
+      evidence[feature] = { status: "unknown" };
+    }
+  }
+  return evidence;
+}
 
 function buildAddress(tags) {
   const parts = [
@@ -276,6 +338,9 @@ function buildAddress(tags) {
 
 function inferCategoryLabel(tags) {
   if (tags.amenity) return `amenity=${tags.amenity}`;
+  if (tags.highway) return `highway=${tags.highway}`;
+  if (tags.railway) return `railway=${tags.railway}`;
+  if (tags.public_transport) return `public_transport=${tags.public_transport}`;
   if (tags.shop) return `shop=${tags.shop}`;
   if (tags.tourism) return `tourism=${tags.tourism}`;
   if (tags.leisure) return `leisure=${tags.leisure}`;
@@ -289,10 +354,24 @@ const RAW_TAG_KEYS = [
   "shop",
   "tourism",
   "leisure",
+  "highway",
+  "railway",
+  "public_transport",
+  "footway",
+  "kerb",
+  "crossing",
+  "surface",
+  "smoothness",
+  "incline",
+  "step_count",
+  "ramp",
+  "ramp:wheelchair",
   "cuisine",
   "opening_hours",
   "phone",
   "website",
+  "shelter",
+  "bench",
   "wheelchair",
   "toilets:wheelchair",
   "capacity:disabled",
@@ -302,54 +381,61 @@ const RAW_TAG_KEYS = [
   "description",
 ];
 
-function buildAccessibilityEvidence(tags) {
-  const evidence = {};
-  for (const [feature, tagKeys] of Object.entries(ACCESSIBILITY_TAG_MAP)) {
-    let found = null;
-    for (const key of tagKeys) {
-      if (tags[key] !== undefined && tags[key] !== "") {
-        found = { key, value: tags[key] };
-        break;
-      }
-    }
-    if (found) {
-      // The tag exists on the OSM object — community-contributed evidence.
-      // We report exactly what the tag says, nothing more.
-      evidence[feature] = {
-        status: "community_reported",
-        sourceTag: found.key,
-        value: found.value,
-      };
-    } else {
-      // No tag: honestly unknown. Never inferred from category/name.
-      evidence[feature] = { status: "unknown" };
-    }
-  }
-  return evidence;
-}
+// ── Old buildAccessibilityEvidence already removed — see group-aware
+//    version above. ──────────────────────────────────────────────────────
 
-function normalizeElement(element) {
+function normalizeElement(element, group, outputMode) {
   const tags = element.tags || {};
   const name = tags.name || tags["name:en"] || null;
 
-  // Coordinates: nodes have lat/lon; ways/relations use the "center"
-  // property that `out center;` provides.
+  // Geometry handling:
+  //   - Nodes and `out center` ways → point (latitude/longitude).
+  //   - `out geom` ways → the REAL way geometry (array of lat/lon),
+  //     rendered as a polyline. A centre point is never substituted
+  //     for a linear feature's geometry, and no coordinates are ever
+  //     fabricated.
+  const hasGeom =
+    outputMode === "geom" && Array.isArray(element.geometry) && element.geometry.length >= 2;
+
   const lat = element.lat ?? element.center?.lat ?? null;
   const lon = element.lon ?? element.center?.lon ?? null;
 
-  return {
+  const result = {
     id: `${element.type}/${element.id}`,
+    kind: hasGeom ? "line" : "point",
+    group,
     name,
     category: inferCategoryLabel(tags),
-    latitude: lat,
-    longitude: lon,
+    latitude: hasGeom ? null : lat,
+    longitude: hasGeom ? null : lon,
     address: buildAddress(tags),
     rawTags: Object.fromEntries(
       RAW_TAG_KEYS.filter((k) => tags[k] !== undefined).map((k) => [k, tags[k]])
     ),
-    accessibility: buildAccessibilityEvidence(tags),
+    accessibility: buildAccessibilityEvidence(tags, group),
   };
+
+  if (hasGeom) {
+    result.geometry = element.geometry
+      .filter((p) => Number.isFinite(p?.lat) && Number.isFinite(p?.lon))
+      .map((p) => ({ lat: p.lat, lon: p.lon }));
+    // A degenerate geometry is not a line.
+    if (result.geometry.length < 2) {
+      result.kind = "point";
+      result.geometry = undefined;
+      // Without node/centre coordinates there is nothing to plot.
+      result.latitude = lat;
+      result.longitude = lon;
+    }
+  }
+
+  return result;
 }
+
+// Result caps per group. Pedestrian infrastructure is made of many
+// short linear features, so a slightly higher cap is allowed; the
+// geographic radius already bounds the query.
+const MAX_RESULTS_BY_GROUP = { places: 20, transport: 20, pedestrian: 50 };
 
 // ── Public entry point ───────────────────────────────────────────────────
 
@@ -358,25 +444,32 @@ export async function searchPlaces(q) {
   const cached = cacheGet(cacheKey);
   if (cached) return cached;
 
-  const { whereText, whatEntry, normalizedQuery } = parseQuery(q);
+  const { whereText, whatEntry, group, normalizedQuery } = parseQuery(q);
+  const outputMode = outputModeFor(whatEntry);
 
   // Step 1: where
   const location = await geocode(whereText);
 
   // Step 2: what, near the where
-  const elements = await overpassSearch(location, overpassFilterFor(whatEntry));
+  const elements = await overpassSearch(
+    location,
+    overpassFilterFor(whatEntry),
+    outputMode
+  );
 
-  // Normalize, keep only elements with a name and coordinates,
-  // cap at 20.
+  // Normalize. Places must be NAMED (an unnamed building is noise);
+  // transport stops and pedestrian features may be unnamed (real
+  // infrastructure like nameless footways and platforms) — they are
+  // labelled by category on the client. Points need coordinates;
+  // lines need a real geometry of ≥ 2 points.
   const results = elements
-    .map(normalizeElement)
-    .filter(
-      (r) =>
-        r.name !== null &&
-        r.latitude !== null &&
-        r.longitude !== null
-    )
-    .slice(0, MAX_RESULTS);
+    .map((el) => normalizeElement(el, group, outputMode))
+    .filter((r) => {
+      if (group === "places" && r.name === null) return false;
+      if (r.kind === "line") return r.geometry && r.geometry.length >= 2;
+      return r.latitude !== null && r.longitude !== null;
+    })
+    .slice(0, MAX_RESULTS_BY_GROUP[group] || 20);
 
   const response = {
     success: true,
@@ -386,6 +479,7 @@ export async function searchPlaces(q) {
       lat: location.lat,
       lon: location.lon,
     },
+    group,
     category: categoryNameFor(whatEntry),
     count: results.length,
     results,

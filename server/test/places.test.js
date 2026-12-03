@@ -323,6 +323,201 @@ async function main() {
   check("responds 429", res.status === 429, `got ${res.status}`);
   check("geocoder called exactly once (no retry)", nominatimCalls === 1, `called ${nominatimCalls} times`);
 
+  // ── New group cases (Phase 1 expansion) ─────────────────────────────
+
+  const BUS_STOP_ELEMENTS = [
+    {
+      type: "node",
+      id: 2001,
+      lat: 31.2247,
+      lon: 75.7657,
+      tags: {
+        highway: "bus_stop",
+        name: "City Bus Stop",
+        wheelchair: "yes",
+        shelter: "yes",
+        tactile_paving: "yes",
+      },
+    },
+    {
+      type: "node",
+      id: 2002,
+      lat: 31.2249,
+      lon: 75.7659,
+      tags: { highway: "bus_stop" }, // unnamed, no accessibility tags
+    },
+  ];
+
+  // Case 6: transport group — bus stops
+  console.log("\nCase 6: bus stops (transport group)");
+  let busQuery = null;
+  res = await withMockedFetch(
+    (url, options) => {
+      const u = String(url);
+      if (isNominatim(u)) return Promise.resolve(jsonResponse(200, NOMINATIM_HIT));
+      if (isAsia(u) || isPlanet(u)) {
+        busQuery = decodeURIComponent(String(options?.body || ""));
+        return Promise.resolve(jsonResponse(200, overpassResponse(BUS_STOP_ELEMENTS)));
+      }
+      return Promise.resolve(jsonResponse(404, {}));
+    },
+    () => fetch(`${base}/api/places/search?q=${encodeURIComponent("bus stops in Phagwara")}`)
+  );
+  body = await res.json();
+  check("responds 200", res.status === 200, `got ${res.status}`);
+  check("group is transport", body.group === "transport", body.group);
+  check("query used highway=bus_stop filter", /highway"="bus_stop/.test(busQuery || ""), (busQuery || "").slice(0, 140));
+  check("both stops returned (unnamed allowed for transport)", body.count === 2, `got ${body.count}`);
+
+  const cityStop = body.results?.find((r) => r.name === "City Bus Stop");
+  check("named stop present", Boolean(cityStop));
+  if (cityStop) {
+    check(
+      "wheelchair_boarding from real tag (community_reported)",
+      cityStop.accessibility.wheelchair_boarding?.status === "community_reported" &&
+        cityStop.accessibility.wheelchair_boarding.value === "yes",
+      JSON.stringify(cityStop.accessibility.wheelchair_boarding)
+    );
+    check(
+      "shelter attribute from real tag",
+      cityStop.accessibility.shelter?.status === "community_reported",
+      JSON.stringify(cityStop.accessibility.shelter)
+    );
+    check(
+      "transport feature set used (no place features leaked)",
+      cityStop.accessibility.step_free_platform?.status !== undefined &&
+        cityStop.accessibility.accessible_restroom === undefined,
+      Object.keys(cityStop.accessibility).join(",")
+    );
+  }
+  const bareStop = body.results?.find((r) => r.id === "node/2002");
+  check("unnamed stop returned", Boolean(bareStop));
+  if (bareStop) {
+    const allUnknown = Object.values(bareStop.accessibility).every(
+      (e) => e.status === "unknown"
+    );
+    check(
+      "stop without tags: ALL transport attributes unknown (a stop existing ≠ accessible)",
+      allUnknown,
+      JSON.stringify(bareStop.accessibility)
+    );
+  }
+
+  // Case 7: pedestrian group — footways with REAL geometry
+  console.log("\nCase 7: footways with real way geometry");
+  const FOOTWAY_ELEMENTS = [
+    {
+      type: "way",
+      id: 3001,
+      geometry: [
+        { lat: 31.2241, lon: 75.7651 },
+        { lat: 31.2245, lon: 75.7656 },
+        { lat: 31.2250, lon: 75.7660 },
+      ],
+      tags: { highway: "footway", surface: "concrete", tactile_paving: "yes" },
+    },
+    {
+      type: "way",
+      id: 3002,
+      geometry: [{ lat: 31.2260, lon: 75.7670 }], // degenerate: 1 point
+      tags: { highway: "footway" },
+    },
+  ];
+  let footwayQuery = null;
+  res = await withMockedFetch(
+    (url, options) => {
+      const u = String(url);
+      if (isNominatim(u)) return Promise.resolve(jsonResponse(200, NOMINATIM_HIT));
+      if (isAsia(u) || isPlanet(u)) {
+        footwayQuery = decodeURIComponent(String(options?.body || ""));
+        return Promise.resolve(jsonResponse(200, overpassResponse(FOOTWAY_ELEMENTS)));
+      }
+      return Promise.resolve(jsonResponse(404, {}));
+    },
+    () => fetch(`${base}/api/places/search?q=${encodeURIComponent("footways in Phagwara")}`)
+  );
+  body = await res.json();
+  check("responds 200", res.status === 200, `got ${res.status}`);
+  check("group is pedestrian", body.group === "pedestrian", body.group);
+  check("query requested geometry output (out geom)", /out geom;/.test(footwayQuery || ""), (footwayQuery || "").slice(-80));
+
+  const footway = body.results?.find((r) => r.id === "way/3001");
+  check("real footway returned", Boolean(footway));
+  if (footway) {
+    check("kind is line", footway.kind === "line", footway.kind);
+    check(
+      "geometry preserved (3 real points, not a centre point)",
+      Array.isArray(footway.geometry) && footway.geometry.length === 3 &&
+        footway.geometry[0].lat === 31.2241,
+      JSON.stringify(footway.geometry?.slice(0, 1))
+    );
+    check("no fabricated centre coordinates for a line", footway.latitude === null && footway.longitude === null, `${footway.latitude},${footway.longitude}`);
+    check(
+      "surface_condition from real tag",
+      footway.accessibility.surface_condition?.status === "community_reported",
+      JSON.stringify(footway.accessibility.surface_condition)
+    );
+    check(
+      "tactile_paving from real tag",
+      footway.accessibility.tactile_paving?.status === "community_reported",
+      JSON.stringify(footway.accessibility.tactile_paving)
+    );
+    check(
+      "kerb_ramps stays unknown (no kerb tag)",
+      footway.accessibility.kerb_ramps?.status === "unknown",
+      JSON.stringify(footway.accessibility.kerb_ramps)
+    );
+  }
+  const degenerate = body.results?.find((r) => r.id === "way/3002");
+  check("degenerate 1-point geometry not shown as a line", !degenerate || degenerate.kind !== "line", JSON.stringify(degenerate));
+
+  // Case 8: kerb ramp value test — kerb=flush counts, kerb=raised does NOT
+  console.log("\nCase 8: kerb ramp value test (flush yes, raised no)");
+  const KERB_ELEMENTS = [
+    {
+      type: "node",
+      id: 4001,
+      lat: 31.2244,
+      lon: 75.7655,
+      tags: { kerb: "flush", tactile_paving: "yes" },
+    },
+    {
+      type: "node",
+      id: 4002,
+      lat: 31.2246,
+      lon: 75.7656,
+      tags: { kerb: "raised" },
+    },
+  ];
+  res = await withMockedFetch(
+    (url) => {
+      const u = String(url);
+      if (isNominatim(u)) return Promise.resolve(jsonResponse(200, NOMINATIM_HIT));
+      if (isAsia(u) || isPlanet(u)) {
+        return Promise.resolve(jsonResponse(200, overpassResponse(KERB_ELEMENTS)));
+      }
+      return Promise.resolve(jsonResponse(404, {}));
+    },
+    () => fetch(`${base}/api/places/search?q=${encodeURIComponent("kerb ramps in Phagwara")}`)
+  );
+  body = await res.json();
+  const flush = body.results?.find((r) => r.id === "node/4001");
+  const raised = body.results?.find((r) => r.id === "node/4002");
+  if (flush) {
+    check(
+      "kerb=flush counts as kerb_ramp evidence",
+      flush.accessibility.kerb_ramps?.status === "community_reported",
+      JSON.stringify(flush.accessibility.kerb_ramps)
+    );
+  }
+  if (raised) {
+    check(
+      "kerb=raised is NOT a ramp (stays unknown)",
+      raised.accessibility.kerb_ramps?.status === "unknown",
+      JSON.stringify(raised.accessibility.kerb_ramps)
+    );
+  }
+
   server.close();
   console.log(`\n──────────────────────────────`);
   console.log(`Passed: ${passed}  Failed: ${failed}`);

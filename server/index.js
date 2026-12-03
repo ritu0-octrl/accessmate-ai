@@ -12,6 +12,7 @@
 import "dotenv/config";
 import express from "express";
 import cors from "cors";
+import accessibilityRoutes from "./routes/accessibility.js";
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -25,6 +26,9 @@ app.use(
 
 // Parse JSON request bodies (needed later for community reports).
 app.use(express.json());
+
+// Feature routes
+app.use("/api", accessibilityRoutes);
 
 // ── Health endpoint ────────────────────────────────────────────────────────
 // Simple liveness probe. Also reports which integrations have keys

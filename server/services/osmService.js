@@ -1,0 +1,389 @@
+// ACCESSMATE AI — OpenStreetMap discovery service
+//
+// Two public endpoints of the OSM ecosystem, used with their fair-use rules:
+//
+//   1. Nominatim (geocoding): max 1 request/second, descriptive
+//      User-Agent required. https://nominatim.openstreetmap.org
+//   2. Overpass API (place data around a coordinate): public mirrors,
+//      also kept to 1 request/second for safety.
+//
+// Both are called ONLY when a user submits a search — never as
+// autocomplete. All external calls use Node's built-in fetch.
+//
+// Accessibility evidence: reported ONLY when a place's OSM tags actually
+// contain the relevant key. A place's category or name NEVER implies
+// accessibility. OSM tags are community-contributed, so any present
+// evidence is labeled community_reported. Missing tags → unknown.
+
+import {
+  parseQuery,
+  overpassFilterFor,
+  categoryNameFor,
+} from "../lib/placesCategories.js";
+
+const NOMINATIM_URL = "https://nominatim.openstreetmap.org/search";
+
+// Overpass instances, in preference order.
+//   PLANET instances mirror the full worldwide OSM dataset: a valid
+//   response (even an empty one) is authoritative for Indian queries.
+//   REGIONAL instances only carry part of the world: an empty response
+//   from them means "I don't have this region", not "nothing exists",
+//   so we only accept a non-empty response from them.
+const OVERPASS_PLANET = [
+  "https://overpass-api.de/api/interpreter",
+  "https://overpass.osm-mannheim.de/api/interpreter",
+  "https://overpass.osm.jp/api/interpreter",
+  "https://overpass.kumi.systems/api/interpreter",
+  "https://overpass.private.coffee/api/interpreter",
+];
+const OVERPASS_REGIONAL = ["https://overpass.osm.ch/api/interpreter"];
+
+const USER_AGENT =
+  "ACCESSMATE-AI/1.0 (accessibility discovery project; hackathon demo)";
+
+const SEARCH_RADIUS_M = 3000; // per spec: 3 km radius
+const MAX_RESULTS = 20; // per spec: cap at 20
+const REQUEST_TIMEOUT_MS = 15000; // per-request timeout
+const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes, per spec
+
+// ── Cross-request rate limiting: minimum 1 second between ANY external
+// request the app makes (shared by Nominatim and Overpass). ────────────────
+
+let lastExternalRequestAt = 0;
+
+async function rateLimitedFetch(url, options) {
+  const wait = 1000 - (Date.now() - lastExternalRequestAt);
+  if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+  lastExternalRequestAt = Date.now();
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: controller.signal,
+      headers: {
+        "User-Agent": USER_AGENT,
+        "Accept-Language": "en",
+        ...(options?.headers || {}),
+      },
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ── In-memory cache (5 minutes) ───────────────────────────────────────────
+
+const cache = new Map(); // key → { value, expiresAt }
+
+function cacheGet(key) {
+  const hit = cache.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) {
+    cache.delete(key);
+    return null;
+  }
+  return hit.value;
+}
+
+function cacheSet(key, value) {
+  cache.set(key, { value, expiresAt: Date.now() + CACHE_TTL_MS });
+}
+
+// ── Errors ────────────────────────────────────────────────────────────────
+
+export class PlacesError extends Error {
+  constructor(message, { code, status } = {}) {
+    super(message);
+    this.code = code;
+    this.status = status;
+  }
+}
+
+// ── Step 1: geocode the location via Nominatim ────────────────────────────
+
+async function geocode(whereText) {
+  const url = `${NOMINATIM_URL}?q=${encodeURIComponent(whereText)}&format=json&limit=1&countrycodes=in`;
+
+  let res;
+  try {
+    res = await rateLimitedFetch(url, { method: "GET" });
+  } catch (err) {
+    throw new PlacesError("The geocoding service could not be reached.", {
+      code: "GEOCODE_UNREACHABLE",
+      status: 502,
+    });
+  }
+
+  // Per spec: do not retry 403/429 (rate limited) — surface a clear error.
+  if (res.status === 403 || res.status === 429) {
+    throw new PlacesError(
+      "The geocoding service is rate-limiting us. Please try again in a minute.",
+      { code: "GEOCODE_RATE_LIMITED", status: 429 }
+    );
+  }
+  if (!res.ok) {
+    throw new PlacesError("The geocoding service returned an error.", {
+      code: "GEOCODE_ERROR",
+      status: 502,
+    });
+  }
+
+  const hits = await res.json().catch(() => []);
+  if (!Array.isArray(hits) || hits.length === 0) {
+    throw new PlacesError(
+      `We couldn't find a location for "${whereText}". Try a city, locality or landmark name.`,
+      { code: "LOCATION_NOT_FOUND", status: 404 }
+    );
+  }
+
+  const hit = hits[0];
+  return {
+    name: hit.display_name || hit.name || whereText,
+    lat: parseFloat(hit.lat),
+    lon: parseFloat(hit.lon),
+  };
+}
+
+// ── Step 2: query Overpass for nearby places ─────────────────────────────
+
+// Query Overpass instances in order; return the first successful,
+// valid JSON response with element data.
+//
+// The single-request-per-second rate limit applies ACROSS all
+// instances, so a failed attempt still waits a full second before
+// the next.
+//
+// Planet instances: any valid response is final — including an
+//   empty one ("genuinely nothing near this location").
+// Regional instances: only a NON-EMPTY response is accepted;
+//   empty means "this mirror doesn't cover that region", and we
+//   move on. If everything fails, we report unavailability —
+//   we never fabricate places.
+async function overpassSearch(location, filter) {
+  const query = `[out:json][timeout:25];
+(
+  ${filter}
+  (around:${SEARCH_RADIUS_M},${location.lat},${location.lon});
+);
+out center;`;
+
+  const tryInstance = async (instanceUrl, acceptEmpty) => {
+    let res;
+    try {
+      res = await rateLimitedFetch(instanceUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: `data=${encodeURIComponent(query)}`,
+      });
+    } catch (err) {
+      return { error: "unreachable" };
+    }
+
+    // Do not retry 403/429 — move on (still 1 req/sec globally).
+    if (res.status === 403 || res.status === 429) {
+      return { error: "rate_limited" };
+    }
+    if (!res.ok) {
+      return { error: "bad_status" };
+    }
+
+    const data = await res.json().catch(() => null);
+    if (!data || !Array.isArray(data.elements)) {
+      return { error: "malformed" };
+    }
+    if (data.elements.length === 0 && !acceptEmpty) {
+      return { error: "no_regional_data" };
+    }
+    return { elements: data.elements };
+  };
+
+  let lastErrorKind = null;
+
+  // Planet instances first — a valid response here is final.
+  for (const url of OVERPASS_PLANET) {
+    const result = await tryInstance(url, true);
+    if (result.elements) return result.elements;
+    if (result.error === "no_regional_data") continue;
+    lastErrorKind = result.error;
+  }
+
+  // All planet instances failed — try regional ones, but only accept
+  // a non-empty response (they may not cover India).
+  for (const url of OVERPASS_REGIONAL) {
+    const result = await tryInstance(url, false);
+    if (result.elements) return result.elements;
+    lastErrorKind = result.error;
+  }
+
+  const messages = {
+    unreachable: "The Overpass service could not be reached.",
+    rate_limited:
+      "The place data service is rate-limiting us. Please try again in a minute.",
+    bad_status: "The Overpass service returned an error.",
+    malformed: "The Overpass service returned malformed data.",
+  };
+
+  throw new PlacesError(
+    messages[lastErrorKind] || "The Overpass service could not be reached.",
+    {
+      code: lastErrorKind === "rate_limited" ? "OVERPASS_RATE_LIMITED" : "OVERPASS_UNAVAILABLE",
+      status: lastErrorKind === "rate_limited" ? 429 : 502,
+    }
+  );
+}
+
+// ── Normalization: OSM element → ACCESSMATE result ───────────────────────
+
+// Map of the accessibility evidence we track → the OSM tag keys that
+// provide it. A feature is only ever reported when one of these keys
+// actually exists on the element.
+const ACCESSIBILITY_TAG_MAP = {
+  wheelchair_access: ["wheelchair", "wheelchair:description", "stepfree"],
+  accessible_restroom: ["toilets:wheelchair", "toilets:disabled"],
+  accessible_parking: ["capacity:disabled", "disabled_parking"],
+  accessible_seating: ["indoor_seating:wheelchair"],
+  lifts_elevators: ["elevator", "lift"],
+  visual_accessibility: ["tactile_paving", "blind", "description:blind"],
+};
+
+function buildAddress(tags) {
+  const parts = [
+    tags["addr:housenumber"],
+    tags["addr:street"],
+    tags["addr:suburb"],
+    tags["addr:city"] || tags["addr:town"] || tags["addr:village"],
+    tags["addr:state"],
+    tags["addr:postcode"],
+  ].filter(Boolean);
+  return parts.length ? parts.join(", ") : null;
+}
+
+function inferCategoryLabel(tags) {
+  if (tags.amenity) return `amenity=${tags.amenity}`;
+  if (tags.shop) return `shop=${tags.shop}`;
+  if (tags.tourism) return `tourism=${tags.tourism}`;
+  if (tags.leisure) return `leisure=${tags.leisure}`;
+  if (tags.office) return `office=${tags.office}`;
+  return "place";
+}
+
+// Relevant raw tags we pass through to the client (small, useful subset).
+const RAW_TAG_KEYS = [
+  "amenity",
+  "shop",
+  "tourism",
+  "leisure",
+  "cuisine",
+  "opening_hours",
+  "phone",
+  "website",
+  "wheelchair",
+  "toilets:wheelchair",
+  "capacity:disabled",
+  "tactile_paving",
+  "stepfree",
+  "wheelchair:description",
+  "description",
+];
+
+function buildAccessibilityEvidence(tags) {
+  const evidence = {};
+  for (const [feature, tagKeys] of Object.entries(ACCESSIBILITY_TAG_MAP)) {
+    let found = null;
+    for (const key of tagKeys) {
+      if (tags[key] !== undefined && tags[key] !== "") {
+        found = { key, value: tags[key] };
+        break;
+      }
+    }
+    if (found) {
+      // The tag exists on the OSM object — community-contributed evidence.
+      // We report exactly what the tag says, nothing more.
+      evidence[feature] = {
+        status: "community_reported",
+        sourceTag: found.key,
+        value: found.value,
+      };
+    } else {
+      // No tag: honestly unknown. Never inferred from category/name.
+      evidence[feature] = { status: "unknown" };
+    }
+  }
+  return evidence;
+}
+
+function normalizeElement(element) {
+  const tags = element.tags || {};
+  const name = tags.name || tags["name:en"] || null;
+
+  // Coordinates: nodes have lat/lon; ways/relations use the "center"
+  // property that `out center;` provides.
+  const lat = element.lat ?? element.center?.lat ?? null;
+  const lon = element.lon ?? element.center?.lon ?? null;
+
+  return {
+    id: `${element.type}/${element.id}`,
+    name,
+    category: inferCategoryLabel(tags),
+    latitude: lat,
+    longitude: lon,
+    address: buildAddress(tags),
+    rawTags: Object.fromEntries(
+      RAW_TAG_KEYS.filter((k) => tags[k] !== undefined).map((k) => [k, tags[k]])
+    ),
+    accessibility: buildAccessibilityEvidence(tags),
+  };
+}
+
+// ── Public entry point ───────────────────────────────────────────────────
+
+export async function searchPlaces(q) {
+  const cacheKey = `q:${q.trim().toLowerCase()}`;
+  const cached = cacheGet(cacheKey);
+  if (cached) return cached;
+
+  const { whereText, whatEntry, normalizedQuery } = parseQuery(q);
+
+  // Step 1: where
+  const location = await geocode(whereText);
+
+  // Step 2: what, near the where
+  const elements = await overpassSearch(location, overpassFilterFor(whatEntry));
+
+  // Normalize, keep only elements with a name and coordinates,
+  // cap at 20.
+  const results = elements
+    .map(normalizeElement)
+    .filter(
+      (r) =>
+        r.name !== null &&
+        r.latitude !== null &&
+        r.longitude !== null
+    )
+    .slice(0, MAX_RESULTS);
+
+  const response = {
+    success: true,
+    query: normalizedQuery,
+    location: {
+      name: location.name,
+      lat: location.lat,
+      lon: location.lon,
+    },
+    category: categoryNameFor(whatEntry),
+    count: results.length,
+    results,
+  };
+
+  cacheSet(cacheKey, response);
+  return response;
+}
+
+// Test hook: clear cache between tests (NOT used by routes).
+export function __clearCacheForTests() {
+  cache.clear();
+  lastExternalRequestAt = 0;
+}
